@@ -681,58 +681,7 @@ def status():
 
 
 @app.post("/api/paper/settings")
-async def update_paper_settings(request: Request):
-    """Update only the paper buy amount; adaptive exits are managed by the engine."""
-    origin=request.headers.get("origin","")
-    host=request.headers.get("host","")
-    if not origin or origin not in ("https://"+host,"http://"+host):
-        return JSONResponse({"error":"Origem não autorizada"},status_code=403)
-    if request.headers.get("content-type","").split(";")[0].strip()!="application/json":
-        return JSONResponse({"error":"JSON obrigatório"},status_code=415)
-    if int(request.headers.get("content-length") or "0")>1024:
-        return JSONResponse({"error":"Dados muito grandes"},status_code=413)
-    try:
-        from math import isfinite
-        data=await request.json()
-        settings={"operation_usd":float(data["operation_usd"])}
-        if not all(isfinite(v) for v in settings.values()):
-            raise ValueError()
-        if not (1<=settings["operation_usd"]<=10000):
-            raise ValueError()
-    except (ValueError,TypeError,KeyError,AttributeError):
-        return JSONResponse({"error":"Use valor por operação entre US$ 1 e US$ 10.000"},status_code=400)
-    with LOCK:
-        PAPER_SETTINGS.update(settings)
-        save()
-    return {"ok":True,"paper_settings":dict(PAPER_SETTINGS),"notice":"Novas compras usarão o valor definido; saídas permanecem automáticas."}
-
 @app.post("/api/paper/reset")
-async def reset_paper(request: Request):
-    """Confirmed reset of the public paper portfolio."""
-    global INITIAL_CAPITAL, EXTERNAL_FUNDING
-    origin = request.headers.get("origin", "")
-    host = request.headers.get("host", "")
-    if not origin or origin not in ("https://" + host, "http://" + host):
-        return JSONResponse({"error": "Origem não autorizada"}, status_code=403)
-    if request.headers.get("content-type", "").split(";")[0].strip() != "application/json":
-        return JSONResponse({"error": "JSON obrigatório"}, status_code=415)
-    if int(request.headers.get("content-length") or "0") > 1024:
-        return JSONResponse({"error": "Dados muito grandes"}, status_code=413)
-    try:
-        payload = await request.json()
-        amount = float(payload.get("capital_usd"))
-        confirmed = payload.get("confirm_reset") is True
-        from math import isfinite
-        if not confirmed or not isfinite(amount) or amount != 100.0:
-            raise ValueError("Capital inválido ou redefinição não confirmada")
-    except (ValueError, TypeError, AttributeError):
-        return JSONResponse({"error": "O capital inicial é fixo em US$ 100; confirme a redefinição"}, status_code=400)
-    with LOCK:
-        INITIAL_CAPITAL = 100.0
-        EXTERNAL_FUNDING = 0.0
-        ACCOUNT.cash_usd = INITIAL_CAPITAL
-        ACCOUNT.positions.clear()
-        ACCOUNT.events.clear()
-        save()
-    return {"ok": True, "initial_paper_capital_usd": INITIAL_CAPITAL,
-            "notice": "Carteira fictícia reiniciada; operações anteriores apagadas"}
+async def deny_public_paper_changes():
+    """Protect portfolio history and order sizing during the validation run."""
+    return JSONResponse({"error": "Painel em modo somente leitura durante a validação"}, status_code=403)
