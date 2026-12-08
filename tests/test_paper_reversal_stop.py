@@ -1,3 +1,4 @@
+import asyncio
 import json
 import tempfile
 import unittest
@@ -78,6 +79,18 @@ class PaperReversalTests(unittest.TestCase):
         main.buy_every_alert("sol:demo", "sol", 76)
         result = self.account.evaluate_exit("sol:demo", 60)
         self.assertEqual(result["exit_reason"], "adaptive_risk_stop")
+
+    def test_public_mutation_routes_deny_changes(self):
+        self.open_reversal()
+        expected_cash = self.account.cash_usd
+        routes = {route.path: route for route in main.app.routes}
+        for path in ("/api/paper/settings", "/api/paper/reset"):
+            with self.subTest(path=path):
+                self.assertIn("POST", routes[path].methods)
+                response = asyncio.run(routes[path].endpoint())
+                self.assertEqual(response.status_code, 403)
+                self.assertEqual(self.account.cash_usd, expected_cash)
+                self.assertEqual(len(self.account.events), 1)
 
     def test_radar_journal_buy_and_dashboard_status(self):
         timestamp = main.time.time()
