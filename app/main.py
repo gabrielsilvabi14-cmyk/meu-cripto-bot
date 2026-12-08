@@ -451,37 +451,43 @@ def swing_week_worker():
         time.sleep(max(0, 900 - (time.monotonic()-started)))
 
 
-def confirm_entry_samples(signal, first, latest):
+def confirm_entry_samples(signal, samples, latest):
+    """Confirm a reversal using actual sequential spot observations, not candles."""
     quote, issue = assess_paper_entry(signal, latest)
     if issue:
         return None, issue
-    initial = valid_price((first or {}).get("price"))
-    initial_liquidity = valid_price((first or {}).get("liquidity"))
-    current_liquidity = valid_price((latest or {}).get("liquidity"))
-    if not initial or not initial_liquidity:
-        return None, "observação inicial indisponível"
-    if first.get("source") != latest.get("source"):
-        return None, "fontes diferentes; confirmação inconclusiva"
-    if current_liquidity < initial_liquidity * 0.90:
-        return None, "liquidez caiu mais de 10% durante observação"
-    if quote < initial:
-        return None, "preço perdeu força durante observação"
-    if signal.get("score", 0) <= 65 and current_liquidity < initial_liquidity:
-        return None, "score baixo e liquidez perdeu força durante confirmação"
+    observations = samples + [latest]
+    if len(observations) < 6:
+        return None, "reversão: histórico insuficiente"
+    prices = [valid_price(o.get("price")) for o in observations]
+    liquidities = [valid_price(o.get("liquidity")) for o in observations]
+    if not all(prices) or not all(liquidities) or not latest.get("source") or any(o.get("source") != latest.get("source") for o in observations):
+        return None, "reversão: dados ausentes ou fontes diferentes"
+    low_index = min(range(1, len(prices)-2), key=lambda i: prices[i])
+    low = prices[low_index]
+    peak = max(prices[:low_index])
+    drawdown = 1 - low / peak
+    if not 0.25 <= drawdown <= 0.65:
+        return None, "reversão: queda fora de 25-65%"
+    if min(prices[low_index+1:]) <= low or not prices[-1] > prices[-2] > prices[-3] or quote < low * 1.08:
+        return None, "reversão: fundo ou recuperação não confirmados"
+    if liquidities[-1] < liquidities[low_index] or liquidities[-1] < liquidities[-2]:
+        return None, "reversão: liquidez diminuindo"
     buy, sell = latest.get("buy_volume_1m"), latest.get("sell_volume_1m")
-    if isinstance(buy, (int, float)) and isinstance(sell, (int, float)) and buy <= sell:
-        return None, "pressão compradora não confirmada na segunda observação"
+    previous_buy = observations[-2].get("buy_volume_1m")
+    if not all(isinstance(v, (int, float)) and v >= 0 for v in (buy, sell, previous_buy)) or buy <= sell or buy <= previous_buy:
+        return None, "reversão: fluxo comprador crescente não confirmado"
     for metric in ("top10_ratio", "sniper_ratio", "bundler_ratio"):
         value = latest.get(metric)
-        if isinstance(value, (int, float)) and value >= 0.50:
-            return None, "auditoria atual acima ou igual a 50%: " + metric
+        if not isinstance(value, (int, float)) or not 0 <= value < 0.30:
+            return None, "reversão: auditoria ausente ou acima do limite: " + metric
     return quote, None
 
 
 def signal_worker():
     """Read Telegram-approved signals promptly and explain every paper decision."""
     global RADAR_SIGNAL_OFFSET
-    logging.info("Paper signal consumer started; spot confirmation enabled")
+    logging.info("Paper signal consumer started; spot reversal confirmation enabled")
     pending = {}
     while True:
         try:
@@ -507,12 +513,12 @@ def signal_worker():
                         continue
                     first = fetch_market_observation(candidate_chain, candidate["address"]) if candidate_chain == "sol" else None
                     _, issue = assess_paper_entry(candidate, first)
-                    pending[candidate_key] = (candidate, first, time.monotonic() + (0 if issue else 60), issue)
+                    pending[candidate_key] = (candidate, [first] if first else [], time.monotonic() + (0 if issue else 60), issue)
                     logging.info("PAPER WATCH %s initial_issue=%s", candidate_key, issue)
                 except Exception:
                     logging.exception("PAPER WATCH signal failed")
             ready = [(key, item) for key, item in pending.items() if time.monotonic() >= item[2]]
-            for pending_key, (signal, first, due, initial_issue) in ready:
+            for pending_key, (signal, samples, due, initial_issue) in ready:
                 pending.pop(pending_key, None)
                 try:
                     SIGNAL_STATS["received"] += 1
@@ -522,9 +528,15 @@ def signal_worker():
                     price=valid_price(signal.get("price"))
                     liquidity=valid_price(signal.get("liquidity"))
                     # External OHLCV request outside the account lock.
-                    entry_patterns = []  # Chart patterns not evaluated without OHLCV.
+                    entry_patterns = ["spot_reversal"]
                     observation = fetch_market_observation(chain, signal["address"]) if not initial_issue and chain == "sol" else None
-                    confirmed_price, entry_issue = (None, initial_issue) if initial_issue else confirm_entry_samples(signal, first, observation)
+                    confirmed_price, entry_issue = (None, initial_issue) if initial_issue else confirm_entry_samples(signal, samples, observation)
+                    if entry_issue and observation and len(samples) < 29:
+                        pending[pending_key] = (signal, samples + [observation], time.monotonic() + 60, None)
+                        logging.info("REVERSAL WATCH %s samples=%s reason=%s", key, len(samples)+1, entry_issue)
+                        continue
+                    latest = observation or {}
+                    first = samples[0] if samples else {}
                     logging.info("PAPER WATCH RESULT %s first=%s latest=%s issue=%s", key,
                                  {k: (first or {}).get(k) for k in ("price", "liquidity", "buy_volume_1m", "sell_volume_1m", "source")},
                                  {k: (observation or {}).get(k) for k in ("price", "liquidity", "buy_volume_1m", "sell_volume_1m", "source")}, entry_issue)
@@ -556,7 +568,7 @@ def signal_worker():
                                 LAST_PRICES[key]=confirmed_price
                                 if valid_price(signal.get('market_cap')):
                                     LAST_MARKET_CAPS[key]=valid_price(signal.get('market_cap'))
-                                MARKET.setdefault("paper_decisions",[]).append({"token":key,"result":"comprado","reason":"Radar e duas observações spot; sem validação de velas","timestamp":datetime.now(timezone.utc).isoformat()})
+                                MARKET.setdefault("paper_decisions",[]).append({"token":key,"result":"comprado","reason":"Reversão spot confirmada; sem validação de velas","timestamp":datetime.now(timezone.utc).isoformat()})
                                 SIGNAL_STATS["bought"] += 1
                                 logging.info("PAPER BUY from Telegram Radar %s: %s entry_at=%s entry_price=%s migration_status=%s migration_age_minutes=%s score=%s",key,event,event.get("timestamp"),event.get("entry_price"),signal.get("migration_status","nao_verificada"),signal.get("migration_age_minutes"),signal.get("score"))
                                 save()
@@ -650,7 +662,7 @@ def status():
             p["peak_price"] = paper_pos.peak_price
             p["market_signals"] = paper_pos.last_market_signals
         return {"mode": "paper", "connected_to_gmgn": MARKET["connected"],
-                "trading_enabled": False, "paper_enabled": True, "networks": ["sol", "eth"], "telegram_radar_running": RADAR_PROCESS is not None and RADAR_PROCESS.poll() is None,
+                "trading_enabled": False, "paper_enabled": True, "networks": ["sol"], "telegram_radar_running": RADAR_PROCESS is not None and RADAR_PROCESS.poll() is None,
                 "planned_risk_pct": 2, "paper_settings":dict(PAPER_SETTINGS), "learning":evaluate_learning(ACCOUNT.events), "signal_stats":dict(SIGNAL_STATS), "initial_paper_capital_usd": INITIAL_CAPITAL, "external_funding_usd": EXTERNAL_FUNDING,
                 "cash_usd": round(ACCOUNT.cash_usd, 4),
                 "estimated_equity_usd": round(equity, 4) if len(positions) == sum(p["estimated_value_usd"] is not None for p in positions) else None,
