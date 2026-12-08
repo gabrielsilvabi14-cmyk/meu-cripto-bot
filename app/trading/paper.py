@@ -32,6 +32,7 @@ class Position:
     candle_patterns: list = field(default_factory=list)
     trailing_breaches: int = 0
     last_liquidity: float | None = None
+    reversal_floor: float | None = None
 
 @dataclass
 class PaperAccount:
@@ -85,6 +86,9 @@ class PaperAccount:
             del self.positions[token]
         pnl = proceeds - cost_basis
         event = {"action": "PAPER_SELL", "entry_score": pos.entry_score, "migration_status": pos.migration_status, "migration_age_minutes": pos.migration_age_minutes, "stop_config_pct": pos.stop_pct, "target_config_pct": pos.target_pct, "entry_price": pos.entry_price, "observed_price": price, "observed_at": pos.last_mark_at, "stop_trigger_price": pos.entry_price * (1 - pos.stop_pct / 100), "target_trigger_price": pos.entry_price * (1 + pos.target_pct / 100), "stop_overshoot_pct_points": round(max(0.0, (1 - price / pos.entry_price) * 100 - pos.stop_pct), 3) if getattr(pos, "_exit_reason", "") == "stop_loss" else 0.0, "exit_reason": getattr(pos, "_exit_reason", "manual"), "exit_strategy": pos.exit_strategy, "peak_price": pos.peak_price, "dynamic_stop_price": pos.dynamic_stop_price, "opened_at": pos.opened_at, "market_signals": pos.last_market_signals, "observed_patterns": list(pos.observed_patterns), "entry_patterns": list(pos.entry_patterns), "candle_patterns": list(pos.candle_patterns), "price_sample_count": len(pos.price_samples), "token": token, "network": pos.network, "fraction": fraction, "net_usd": round(proceeds, 4), "cost_basis_usd": round(cost_basis, 4), "realized_pnl_usd": round(pnl, 4), "realized_pnl_pct": round(pnl / cost_basis * 100, 2) if cost_basis else 0, "exit_price": price * (1 - self.slippage_pct / 100), "timestamp": datetime.now(timezone.utc).isoformat()}
+        if pos.reversal_floor is not None:
+            event["reversal_floor"] = pos.reversal_floor
+            event["stop_trigger_price"] = pos.dynamic_stop_price
         self.events.append(event)
         return event
 
@@ -128,6 +132,25 @@ class PaperAccount:
                 if pattern not in pos.observed_patterns:
                     pos.observed_patterns.append(pattern)
         pos.peak_price = max(pos.peak_price or pos.entry_price, price)
+        if pos.reversal_floor is not None:
+            # Paper only: stop 1% below the observed bottom; ratchet 30% below the high.
+            # Do not assume execution at the stop when the next observed quote gaps below it.
+            base_stop = pos.reversal_floor * 0.99
+            trail_stop = pos.peak_price * 0.70 if pos.peak_price > pos.entry_price else 0
+            pos.exit_strategy = "spot_reversal_v1"
+            pos.dynamic_stop_price = max(pos.dynamic_stop_price or 0, base_stop, trail_stop)
+            buy, sell, liquidity = (market.get(k) for k in ("buy_volume_1m", "sell_volume_1m", "liquidity"))
+            if isinstance(liquidity, (int, float)) and isfinite(liquidity) and liquidity > 0:
+                pos.last_liquidity = liquidity
+            if price <= pos.dynamic_stop_price:
+                pos._exit_reason = "reversal_floor_break" if price <= base_stop else "reversal_trailing_stop"
+            elif isinstance(liquidity, (int, float)) and isfinite(liquidity) and (0 <= liquidity < 8000 or (prior_liquidity is not None and 0 <= liquidity < prior_liquidity * 0.80)):
+                pos._exit_reason = "reversal_liquidity_risk"
+            elif all(isinstance(v, (int, float)) and isfinite(v) and v >= 0 for v in (buy, sell)) and sell >= 3000 and sell > max(buy, 1) * 3:
+                pos._exit_reason = "reversal_sell_pressure"
+            else:
+                return None
+            return self.sell(token, price)
         gain_pct = (pos.peak_price / pos.entry_price - 1) * 100
         score = pos.entry_score if pos.entry_score is not None else 60
         # Volatility-sensitive risk floor, not a fixed -15% stop or +50% target.
