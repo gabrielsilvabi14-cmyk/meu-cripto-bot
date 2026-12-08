@@ -333,7 +333,7 @@ def monitor_exits():
         time.sleep(wait_seconds)
 
 
-def buy_every_alert(key,chain,price,market_cap=None,score=None,migration_status="nao_verificada",migration_age_minutes=None,entry_patterns=None):
+def buy_every_alert(key,chain,price,market_cap=None,score=None,migration_status="nao_verificada",migration_age_minutes=None,entry_patterns=None,reversal_floor=None):
     """Independent $20 paper position for each alerted token; virtual funding is explicit."""
     from app.trading.paper import Position
     notional=PAPER_SETTINGS["operation_usd"]
@@ -343,8 +343,10 @@ def buy_every_alert(key,chain,price,market_cap=None,score=None,migration_status=
     if ACCOUNT.cash_usd < required:
         raise ValueError("saldo fictício insuficiente; nenhuma compra ou depósito automático")
     execution_price=price*(1+ACCOUNT.slippage_pct/100)
+    if reversal_floor is not None and not (0 < reversal_floor < price):
+        raise ValueError("fundo da reversão inválido")
     ACCOUNT.cash_usd-=required
-    ACCOUNT.positions[key]=Position(key,chain,notional/execution_price,execution_price,required,datetime.now(timezone.utc).isoformat(),entry_market_cap=market_cap,stop_pct=PAPER_SETTINGS["stop_pct"],target_pct=PAPER_SETTINGS["target_pct"],entry_score=score,migration_status=migration_status,migration_age_minutes=migration_age_minutes,entry_patterns=list(entry_patterns or []))
+    ACCOUNT.positions[key]=Position(key,chain,notional/execution_price,execution_price,required,datetime.now(timezone.utc).isoformat(),entry_market_cap=market_cap,stop_pct=PAPER_SETTINGS["stop_pct"],target_pct=PAPER_SETTINGS["target_pct"],entry_score=score,migration_status=migration_status,migration_age_minutes=migration_age_minutes,entry_patterns=list(entry_patterns or []),reversal_floor=reversal_floor, dynamic_stop_price=reversal_floor * 0.99 if reversal_floor is not None else None, exit_strategy="spot_reversal_v1" if reversal_floor is not None else "adaptive_v3_dynamic")
     event={"action":"PAPER_BUY","token":key,"network":chain,"notional_usd":notional,"fee_usd":fee,"entry_price":execution_price,"entry_patterns":list(entry_patterns or []),"timestamp":datetime.now(timezone.utc).isoformat()}
     ACCOUNT.events.append(event)
     return event
@@ -481,7 +483,7 @@ def confirm_entry_samples(signal, samples, latest):
         value = latest.get(metric)
         if not isinstance(value, (int, float)) or not 0 <= value < 0.30:
             return None, "reversão: auditoria ausente ou acima do limite: " + metric
-    return quote, None
+    return {"price": quote, "floor": low}, None
 
 
 def signal_worker():
@@ -527,10 +529,11 @@ def signal_worker():
                     key=chain+":"+signal["address"]
                     price=valid_price(signal.get("price"))
                     liquidity=valid_price(signal.get("liquidity"))
-                    # External OHLCV request outside the account lock.
+                    # Spot request outside the account lock.
                     entry_patterns = ["spot_reversal"]
                     observation = fetch_market_observation(chain, signal["address"]) if not initial_issue and chain == "sol" else None
-                    confirmed_price, entry_issue = (None, initial_issue) if initial_issue else confirm_entry_samples(signal, samples, observation)
+                    setup, entry_issue = (None, initial_issue) if initial_issue else confirm_entry_samples(signal, samples, observation)
+                    confirmed_price = setup["price"] if setup else None
                     if entry_issue and observation and len(samples) < 29:
                         pending[pending_key] = (signal, samples + [observation], time.monotonic() + 60, None)
                         logging.info("REVERSAL WATCH %s samples=%s reason=%s", key, len(samples)+1, entry_issue)
@@ -561,7 +564,9 @@ def signal_worker():
                             reason="posição já aberta"
                         else:
                             try:
-                                event=buy_every_alert(key,chain,confirmed_price,valid_price(signal.get('market_cap')),signal.get("score"),signal.get("migration_status","nao_verificada"),signal.get("migration_age_minutes"),entry_patterns=entry_patterns)
+                                event=buy_every_alert(key,chain,confirmed_price,valid_price(signal.get('market_cap')),signal.get("score"),signal.get("migration_status","nao_verificada"),signal.get("migration_age_minutes"),entry_patterns=entry_patterns,reversal_floor=setup["floor"])
+                                event["reversal_floor"] = setup["floor"]
+                                event["initial_stop_price"] = ACCOUNT.positions[key].dynamic_stop_price
                                 ACCOUNT.positions[key].last_liquidity = valid_price(latest.get("liquidity"))
                                 event["entry_score"] = signal.get("score")
                                 event["entry_observation"] = {k: latest.get(k) for k in ("source", "liquidity", "buy_volume_1m", "sell_volume_1m")}
@@ -605,7 +610,6 @@ def startup():
     threading.Thread(target=monitor_exits, daemon=True, name="paper-exits").start()
     threading.Thread(target=monitor_post_exit, daemon=True, name="post-exit").start()
     threading.Thread(target=monitor_spot_prices, daemon=True, name="spot-monitor").start()
-    threading.Thread(target=monitor_ohlcv, daemon=True, name="ohlcv-observer").start()
 
 @app.middleware("http")
 async def headers(request, call_next):
